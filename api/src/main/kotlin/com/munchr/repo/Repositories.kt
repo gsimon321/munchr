@@ -10,7 +10,7 @@ import java.util.UUID
 private val json = Json { ignoreUnknownKeys = true }
 
 class CookbookRepository(private val db: Database) {
-    fun insert(title: String, gcsUri: String): UUID =
+    fun insert(title: String, gcsUri: String? = null): UUID =
         db.withConnection { c ->
             c.prepareStatement(
                 """
@@ -20,7 +20,7 @@ class CookbookRepository(private val db: Database) {
                 """.trimIndent(),
             ).use { ps ->
                 ps.setString(1, title)
-                ps.setString(2, gcsUri)
+                if (gcsUri != null) ps.setString(2, gcsUri) else ps.setNull(2, java.sql.Types.VARCHAR)
                 val rs = ps.executeQuery()
                 require(rs.next())
                 rs.getObject("id", UUID::class.java)
@@ -36,7 +36,7 @@ class CookbookRepository(private val db: Database) {
                 CookbookRow(
                     id = rs.getObject("id", UUID::class.java),
                     title = rs.getString("title"),
-                    gcsUri = rs.getString("gcs_uri"),
+                    gcsUri = rs.getString("gcs_uri"),     // nullable after V2 migration
                     ingestStatus = rs.getString("ingest_status"),
                 )
             }
@@ -67,7 +67,7 @@ class CookbookRepository(private val db: Database) {
 data class CookbookRow(
     val id: UUID,
     val title: String,
-    val gcsUri: String,
+    val gcsUri: String?,
     val ingestStatus: String,
 )
 

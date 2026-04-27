@@ -4,6 +4,8 @@ import com.munchr.ai.EmbeddingProvider
 import com.munchr.ai.FakeEmbeddingProvider
 import com.munchr.ai.FakeGeminiPlanner
 import com.munchr.ai.GeminiPlanner
+import com.munchr.ai.OllamaEmbeddingProvider
+import com.munchr.ai.OllamaPlanner
 import com.munchr.ai.VertexEmbeddingProvider
 import com.munchr.ai.VertexGeminiPlanner
 import com.munchr.api.configureRouting
@@ -37,10 +39,16 @@ fun main() {
     val chunks = ChunkRepository(database)
     val mealPlans = MealPlanRepository(database)
 
-    val embedding: EmbeddingProvider =
-        if (config.useFakeAi) FakeEmbeddingProvider() else VertexEmbeddingProvider(config)
-    val gemini: GeminiPlanner =
-        if (config.useFakeAi) FakeGeminiPlanner() else VertexGeminiPlanner(config)
+    val embedding: EmbeddingProvider = when (config.aiBackend) {
+        "ollama" -> OllamaEmbeddingProvider(config)
+        "vertex" -> VertexEmbeddingProvider(config)
+        else -> FakeEmbeddingProvider()
+    }
+    val gemini: GeminiPlanner = when (config.aiBackend) {
+        "ollama" -> OllamaPlanner(config)
+        "vertex" -> VertexGeminiPlanner(config)
+        else -> FakeGeminiPlanner()
+    }
 
     val downloader = GcsDownloader()
     val ocr = OcrService(config)

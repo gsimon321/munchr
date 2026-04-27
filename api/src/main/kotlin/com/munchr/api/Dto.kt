@@ -13,7 +13,7 @@ data class CreateSessionResponse(val id: String)
 data class AnswersRequest(val answers: Map<String, String>)
 
 @Serializable
-data class CreateCookbookRequest(val title: String, val gcsUri: String)
+data class CreateCookbookRequest(val title: String, val gcsUri: String? = null)
 
 @Serializable
 data class CreateCookbookResponse(val id: String)
@@ -22,7 +22,7 @@ data class CreateCookbookResponse(val id: String)
 data class ErrorResponse(val error: String)
 
 @Serializable
-data class IngestDoneResponse(val status: String)
+data class IngestDoneResponse(val status: String, val mode: String? = null)
 
 @Serializable
 data class DemoBootstrapResponse(val cookbookId: String)

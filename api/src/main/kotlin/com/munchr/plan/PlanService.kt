@@ -9,6 +9,7 @@ import com.munchr.repo.SessionRepository
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import org.slf4j.LoggerFactory
 import java.util.UUID
 
 class PlanService(
@@ -19,36 +20,81 @@ class PlanService(
     private val embeddings: EmbeddingProvider,
     private val gemini: GeminiPlanner,
 ) {
+    private val log = LoggerFactory.getLogger(PlanService::class.java)
     private val json = Json { ignoreUnknownKeys = true }
 
+    // For Ollama we retrieve more chunks so the model has enough real recipes to fill
+    // 7 days without hallucinating; each chunk is capped so the total prompt stays
+    // comfortably under the 8192-token context window configured in OllamaPlanner.
+    private val chunkLimit = if (config.aiBackend == "ollama") 12 else 48
+    private val chunkCharCap = if (config.aiBackend == "ollama") 400 else Int.MAX_VALUE
+
     suspend fun generate(sessionId: UUID): String {
+        log.info("[plan] starting generation for session={}", sessionId)
+
+        log.info("[plan] embedding preferences…")
+        val t0 = System.currentTimeMillis()
         val row = sessions.getAnswers(sessionId)
             ?: throw IllegalArgumentException("Submit answers before generating a meal plan.")
         val prefsText = json.encodeToString(JsonObject.serializer(), row.answers)
-        val prefVec = embeddings.embed(listOf(prefsText)).first()
-        sessions.upsertAnswers(sessionId, row.answers, prefVec)
-        val hits = chunks.searchSimilar(prefVec, 48)
+        // Reuse the embedding stored when the user submitted their answers; only compute
+        // a fresh one if none was persisted (e.g. legacy rows without an embedding).
+        val prefVec: FloatArray = if (row.embedding != null) {
+            log.info("[plan] reusing cached preference embedding (skipping Ollama embed call)")
+            row.embedding
+        } else {
+            val vec = embeddings.embed(listOf(prefsText)).first()
+            sessions.upsertAnswers(sessionId, row.answers, vec)
+            vec
+        }
+        log.info("[plan] preference embedding done in {}ms", System.currentTimeMillis() - t0)
+
+        log.info("[plan] searching similar chunks (limit={})…", chunkLimit)
+        val t1 = System.currentTimeMillis()
+        val hits = chunks.searchSimilar(prefVec, chunkLimit)
         if (hits.isEmpty()) {
             throw IllegalStateException("No cookbook chunks indexed yet. Ingest at least one cookbook.")
         }
+        log.info("[plan] vector search returned {} chunks in {}ms", hits.size, System.currentTimeMillis() - t1)
+
         val ctx = hits.joinToString("\n---\n") { h ->
-            "[${h.cookbookTitle ?: "unknown"} p.${h.pageStart ?: "?"}] ${h.chunkText}"
+            val text = if (h.chunkText.length > chunkCharCap) h.chunkText.take(chunkCharCap) + "…" else h.chunkText
+            "[${h.cookbookTitle ?: "unknown"} p.${h.pageStart ?: "?"}] $text"
         }
         val system = """
             You are a home cooking planner. Build ONE coherent weekly dinner plan (7 days: Monday through Sunday).
-            Prefer recipes that appear in the retrieved excerpts. Respect dietary notes in the user preferences.
-            Output MUST be valid JSON only (no markdown fences) with this exact shape:
+
+            STRICT RULES — you MUST follow every one of them:
+            1. ONLY suggest recipes that are explicitly named or described in the retrieved excerpts. Do NOT invent, guess, or use any recipe not present in those excerpts.
+            2. DIETARY RESTRICTIONS ARE ABSOLUTE. If the user lists an ingredient to avoid (e.g. shellfish, nuts, gluten), exclude every recipe that contains that ingredient — even in small quantities. This rule overrides everything else.
+            3. For recipeTitle use the EXACT name as it appears in the excerpt. Do not rename or paraphrase.
+            4. For pageStart copy the page number shown in the excerpt header (e.g. "p.42" → 42). If the excerpt shows "p.?" output null.
+            5. For cookbookTitle copy the name shown in the excerpt header exactly.
+            6. If there are not enough compliant recipes in the excerpts to fill all 7 days, repeat the best-matching ones rather than inventing new ones.
+
+            Output MUST be valid JSON only — no markdown fences, no extra text — with this exact shape:
             {"days":[
-              {"day":"Monday","recipeTitle":"string","cookbookTitle":"string or null","pageStart":0,"notes":"string"},
-              {"day":"Tuesday", ...},
-              ... exactly 7 entries for Monday..Sunday ...
+              {"day":"Monday","recipeTitle":"string","cookbookTitle":"string or null","pageStart":42,"notes":"string"},
+              {"day":"Tuesday","recipeTitle":"string","cookbookTitle":"string or null","pageStart":null,"notes":"string"},
+              ... exactly 7 entries, Monday through Sunday ...
             ]}
         """.trimIndent()
         val user = "User preferences:\n$prefsText\n\nRetrieved excerpts:\n$ctx"
+        val promptChars = system.length + user.length
+        log.info("[plan] calling LLM (model={}, prompt_chars={})…", config.ollamaChatModel.ifEmpty { config.vertexGeminiModel }, promptChars)
+
+        val t2 = System.currentTimeMillis()
         val raw = gemini.generateWeeklyPlanJson(system, user)
+        log.info("[plan] LLM responded in {}ms, response_chars={}", System.currentTimeMillis() - t2, raw.length)
+
         json.parseToJsonElement(raw)
-        val modelVersion = if (config.useFakeAi) "fake" else config.vertexGeminiModel
+        val modelVersion = when (config.aiBackend) {
+            "fake" -> "fake"
+            "ollama" -> config.ollamaChatModel
+            else -> config.vertexGeminiModel
+        }
         mealPlans.insert(sessionId, raw, modelVersion)
+        log.info("[plan] generation complete, total={}ms", System.currentTimeMillis() - t0)
         return raw
     }
 }

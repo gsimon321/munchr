@@ -116,3 +116,50 @@ pre.plan {
 code {
   font-size: 0.85em;
 }
+
+.loading-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  background: #e8f5e9;
+  border: 1px solid #a5d6a7;
+  border-radius: 10px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  font-size: 0.9rem;
+  color: #1b5e20;
+  font-weight: 500;
+}
+
+.hint {
+  font-size: 0.8rem;
+  color: #777;
+  margin: 0.5rem 0 0;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.spinner {
+  display: inline-block;
+  width: 1.1rem;
+  height: 1.1rem;
+  border: 2px solid #a5d6a7;
+  border-top-color: #2d6a4f;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.spinner-btn {
+  display: inline-block;
+  width: 0.85rem;
+  height: 0.85rem;
+  border: 2px solid rgba(255,255,255,0.4);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  vertical-align: middle;
+  margin-right: 0.3rem;
+}

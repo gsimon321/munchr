@@ -8,20 +8,51 @@ import com.munchr.config.AppConfig
 import org.apache.pdfbox.Loader
 import org.apache.pdfbox.text.PDFTextStripper
 
+/**
+ * How to extract text from a cookbook PDF.
+ *
+ *  DIGITAL — PDFBox selectable-text extraction. Fast, free, works for any PDF that has
+ *            an embedded text layer (the common case for digital cookbooks).
+ *  OCR     — Google Document AI. Required for scanned/image-only pages.
+ *  AUTO    — Try DIGITAL first; fall back to OCR if the PDF has no selectable text.
+ *            Requires DOCUMENT_AI_PROCESSOR_NAME when the PDF turns out to be scanned.
+ */
+enum class IngestMode { DIGITAL, OCR, AUTO }
+
 class OcrService(private val config: AppConfig) {
-    fun extractTextFromPdf(pdfBytes: ByteArray): String {
-        val processor = config.documentAiProcessorName
-        if (processor != null) {
-            return runDocumentAi(processor, pdfBytes)
+
+    /**
+     * Legacy entry-point kept for the GCS ingest path (uses AUTO behaviour).
+     */
+    fun extractTextFromPdf(pdfBytes: ByteArray): String = extractText(pdfBytes, IngestMode.AUTO)
+
+    fun extractText(pdfBytes: ByteArray, mode: IngestMode): String = when (mode) {
+        IngestMode.DIGITAL -> {
+            val text = extractDigitalPdfText(pdfBytes)
+            check(text.isNotBlank()) {
+                "No selectable text found in PDF. Use mode=ocr for scanned documents."
+            }
+            text
         }
-        val digital = extractDigitalPdfText(pdfBytes)
-        if (digital.isNotBlank()) {
-            return digital
+        IngestMode.OCR -> {
+            val processor = config.documentAiProcessorName
+                ?: error("DOCUMENT_AI_PROCESSOR_NAME is required for mode=ocr")
+            runDocumentAi(processor, pdfBytes)
         }
-        throw IllegalStateException(
-            "No selectable text found in PDF. For scanned cookbooks set DOCUMENT_AI_PROCESSOR_NAME " +
-                "(full processor resource name) to enable Document AI OCR.",
-        )
+        IngestMode.AUTO -> {
+            val digital = extractDigitalPdfText(pdfBytes)
+            if (digital.isNotBlank()) {
+                digital
+            } else {
+                val processor = config.documentAiProcessorName
+                    ?: throw IllegalStateException(
+                        "No selectable text found in PDF. For scanned cookbooks set " +
+                            "DOCUMENT_AI_PROCESSOR_NAME to enable Document AI OCR, " +
+                            "or use mode=ocr explicitly.",
+                    )
+                runDocumentAi(processor, pdfBytes)
+            }
+        }
     }
 
     private fun runDocumentAi(processorName: String, pdfBytes: ByteArray): String {
@@ -36,9 +67,7 @@ class OcrService(private val config: AppConfig) {
                 .build()
             val response = client.processDocument(request)
             val text = response.document?.text?.trim().orEmpty()
-            if (text.isBlank()) {
-                throw IllegalStateException("Document AI returned empty text for this PDF.")
-            }
+            check(text.isNotBlank()) { "Document AI returned empty text for this PDF." }
             return text
         }
     }
@@ -46,10 +75,13 @@ class OcrService(private val config: AppConfig) {
     private fun extractDigitalPdfText(pdfBytes: ByteArray): String {
         Loader.loadPDF(pdfBytes).use { doc ->
             val stripper = PDFTextStripper()
-            return (0 until doc.numberOfPages).joinToString("\n\n") { pageIndex ->
-                stripper.startPage = pageIndex + 1
-                stripper.endPage = pageIndex + 1
-                stripper.getText(doc).trim()
+            // Prefix each page with a marker so Chunker can assign real page numbers.
+            return (0 until doc.numberOfPages).joinToString("") { pageIndex ->
+                val pageNum = pageIndex + 1
+                stripper.startPage = pageNum
+                stripper.endPage = pageNum
+                val text = stripper.getText(doc).trim()
+                "\n<<<PAGE:$pageNum>>>\n$text"
             }.trim()
         }
     }

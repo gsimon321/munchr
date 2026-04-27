@@ -1,10 +1,10 @@
 package com.munchr.ingest
 
 import com.munchr.ai.EmbeddingProvider
-import com.munchr.config.AppConfig
+import com.munchr.ocr.IngestMode
 import com.munchr.ocr.OcrService
-import com.munchr.repo.CookbookRepository
 import com.munchr.repo.ChunkRepository
+import com.munchr.repo.CookbookRepository
 import com.munchr.storage.GcsDownloader
 import java.util.UUID
 
@@ -15,12 +15,22 @@ class IngestService(
     private val ocr: OcrService,
     private val embedding: EmbeddingProvider,
 ) {
+    /** GCS-sourced ingest — downloads from the URI stored on the cookbook row. */
     suspend fun ingestCookbook(cookbookId: UUID) {
         val row = cookbooks.get(cookbookId) ?: throw IllegalArgumentException("Cookbook not found: $cookbookId")
+        val gcsUri = row.gcsUri ?: throw IllegalArgumentException(
+            "Cookbook $cookbookId has no GCS URI. Use the upload endpoint for local files.",
+        )
+        val bytes = downloader.downloadBytes(gcsUri)
+        ingestBytes(cookbookId, bytes, IngestMode.AUTO)
+    }
+
+    /** Byte-sourced ingest — used for local file uploads; caller supplies the raw PDF bytes. */
+    suspend fun ingestBytes(cookbookId: UUID, pdfBytes: ByteArray, mode: IngestMode) {
+        cookbooks.get(cookbookId) ?: throw IllegalArgumentException("Cookbook not found: $cookbookId")
         cookbooks.setStatus(cookbookId, "processing")
         try {
-            val bytes = downloader.downloadBytes(row.gcsUri)
-            val text = ocr.extractTextFromPdf(bytes)
+            val text = ocr.extractText(pdfBytes, mode)
             chunks.deletePagesAndChunks(cookbookId)
             chunks.insertPage(cookbookId, 1, text)
             val pieces = Chunker.chunk(text)

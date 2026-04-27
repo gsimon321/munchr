@@ -1,24 +1,29 @@
 package com.munchr.api
 
+import com.munchr.ai.EmbeddingProvider
 import com.munchr.db.uuidFromString
 import com.munchr.ingest.IngestService
+import com.munchr.ocr.IngestMode
 import com.munchr.plan.PlanService
 import com.munchr.repo.ChunkRepository
 import com.munchr.repo.CookbookRepository
 import com.munchr.repo.MealPlanRepository
 import com.munchr.repo.SessionRepository
-import com.munchr.ai.EmbeddingProvider
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import io.ktor.http.content.PartData
+import io.ktor.http.content.forEachPart
+import io.ktor.http.content.streamProvider
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -101,13 +106,42 @@ fun Application.configureRouting(
                 return@post
             }
             ingestService.ingestCookbook(cookbookId)
-            call.respond(IngestDoneResponse("ready"))
+            call.respond(IngestDoneResponse("ready", "auto"))
         }
 
-        if (
-            System.getenv("USE_FAKE_AI").equals("true", ignoreCase = true) &&
-            System.getenv("ENABLE_DEV_BOOTSTRAP").equals("true", ignoreCase = true)
-        ) {
+        // Accepts a multipart/form-data request with:
+        //   file  — the PDF binary (required)
+        //   mode  — "digital" | "ocr" | "auto"  (optional, default "digital")
+        post("/cookbooks/{id}/ingest-upload") {
+            val cookbookId = uuidFromString(call.parameters["id"] ?: throw IllegalArgumentException("missing id"))
+            if (cookbooks.get(cookbookId) == null) {
+                call.respond(HttpStatusCode.NotFound, ErrorResponse("cookbook not found"))
+                return@post
+            }
+            var pdfBytes: ByteArray? = null
+            var modeParam = "digital"
+            val multipart = call.receiveMultipart()
+            multipart.forEachPart { part ->
+                when {
+                    part is PartData.FormItem && part.name == "mode" -> modeParam = part.value
+                    part is PartData.FileItem && part.name == "file" -> pdfBytes = part.streamProvider().readBytes()
+                }
+                part.dispose()
+            }
+            val bytes = pdfBytes ?: throw IllegalArgumentException("multipart field 'file' is required")
+            val mode = when (modeParam.lowercase()) {
+                "ocr" -> IngestMode.OCR
+                "auto" -> IngestMode.AUTO
+                else -> IngestMode.DIGITAL
+            }
+            ingestService.ingestBytes(cookbookId, bytes, mode)
+            call.respond(IngestDoneResponse("ready", modeParam))
+        }
+
+        val bootstrapAllowed = System.getenv("ENABLE_DEV_BOOTSTRAP")?.equals("true", ignoreCase = true) == true &&
+            (System.getenv("AI_BACKEND") in listOf("fake", "ollama") ||
+                System.getenv("USE_FAKE_AI")?.equals("true", ignoreCase = true) == true)
+        if (bootstrapAllowed) {
             post("/dev/bootstrap-demo") {
                 val cid = cookbooks.insert(
                     "Demo cookbook",
