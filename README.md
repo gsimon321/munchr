@@ -1,154 +1,211 @@
 # Munchr
 
-Web-first meal planner: a Vite + TypeScript UI talks to a Kotlin ([Ktor](https://ktor.io/)) API. Cookbook PDFs live in GCS, text is chunked and embedded into Postgres with [pgvector](https://github.com/pgvector/pgvector), and a weekly plan is produced via retrieval + an LLM planner. Three AI backends are supported: **fake** (offline stubs), **ollama** (fully local), and **vertex** (Google Cloud).
+Web-first meal planner. A Vite + TypeScript frontend talks to a Kotlin ([Ktor](https://ktor.io/)) API. Cookbook PDFs are chunked and embedded into Postgres with [pgvector](https://github.com/pgvector/pgvector), and a weekly plan is generated via retrieval + an LLM planner.
 
-## Prerequisites
-
-- JDK 21+ for Gradle (toolchain auto-downloads JDK 21 via the Foojay resolver), or use Docker for the API.
-- Node 20+ for the web app.
-- Docker for Postgres.
-- [Ollama](https://ollama.com) — only for the `ollama` backend (see below).
-
-## Run Postgres locally
-
-```bash
-docker compose up -d
-```
-
-Default JDBC URL (matches [api/src/main/kotlin/com/munchr/config/AppConfig.kt](api/src/main/kotlin/com/munchr/config/AppConfig.kt) defaults):
-
-`jdbc:postgresql://localhost:5432/munchr?user=munchr&password=munchr`
-
-## AI backends
-
-The `AI_BACKEND` environment variable selects the stack (falls back to `USE_FAKE_AI` for backward compatibility).
-
-| `AI_BACKEND` | Embeddings | Planner | External deps |
-| --- | --- | --- | --- |
-| `fake` (default) | Deterministic random vectors | Canned JSON | None |
-| `ollama` | Local Ollama model | Local Ollama model | Ollama running on `localhost:11434` |
-| `vertex` | Vertex AI `text-embedding-004` | Vertex AI Gemini | GCP project + ADC |
+Three AI backends are supported: **fake** (offline stubs), **ollama** (fully local), and **vertex** (Google Cloud).
 
 ---
 
-## Run fully locally with Ollama (recommended first-pass)
-
-> **Embedding dimension note**: the schema fixes vectors at **768 dimensions**. `nomic-embed-text` produces exactly 768 — do not swap to a 384- or 1024-dim model without a DB migration.
-
-### 1 — Install and start Ollama
-
-Download from [ollama.com](https://ollama.com/download) then:
+## Quick start (Ollama — fully local)
 
 ```bash
-ollama serve   # starts the API on http://127.0.0.1:11434
-```
+# 1. Start Postgres
+docker compose up -d
 
-### 2 — Pull the required models
-
-```bash
-# 768-dim embedding model — required for pgvector search
+# 2. Start Ollama and pull models (once)
+ollama serve
 ollama pull nomic-embed-text
+ollama pull qwen3.5:4b
 
-# Chat / planning model
-ollama pull qwen3.5
+# 3. Start the API (from api/)
+export JDBC_URL='jdbc:postgresql://localhost:5432/munchr?user=munchr&password=munchr'
+export AI_BACKEND=ollama
+export ENABLE_DEV_BOOTSTRAP=true
+export OLLAMA_CHAT_MODEL=qwen3.5:4b
+./gradlew run
+
+# 4. Seed sample recipes (new terminal)
+curl -s -X POST http://127.0.0.1:8080/dev/bootstrap-demo | jq .
+
+# 5. Start the frontend (from web/)
+npm install
+npm run dev
 ```
 
-First pulls may take a few minutes depending on your connection.
+Open **http://localhost:5173**.
 
-### 3 — Start Postgres
+---
+
+## Prerequisites
+
+| Tool | Version | Notes |
+| --- | --- | --- |
+| Docker | any recent | runs Postgres via `docker compose` |
+| JDK 21+ | 21+ | Gradle toolchain auto-downloads if missing |
+| Node | 20+ | for the Vite frontend |
+| [Ollama](https://ollama.com) | any recent | only required for the `ollama` backend |
+
+---
+
+## Services
+
+| Service | Default address | How to start |
+| --- | --- | --- |
+| Postgres | `localhost:5432` | `docker compose up -d` |
+| Ktor API | `http://localhost:8080` | `./gradlew run` in `api/` |
+| Vite frontend | `http://localhost:5173` | `npm run dev` in `web/` |
+| Ollama | `http://localhost:11434` | `ollama serve` |
+
+The Vite dev server proxies requests prefixed with `/api` to the Ktor backend — no CORS config needed locally.
+
+---
+
+## Step-by-step setup
+
+### 1. Start Postgres
 
 ```bash
 docker compose up -d
 ```
 
-### 4 — Run the API
+This starts `pgvector/pgvector:pg16` with:
 
-From `api/`:
+- **DB:** `munchr`
+- **User / password:** `munchr` / `munchr`
+- **Port:** `5432`
+
+Data is persisted in the `munchr_pg` Docker volume.
+
+### 2. Install and start Ollama
+
+Download from [ollama.com](https://ollama.com/download), then:
+
+```bash
+ollama serve
+```
+
+Pull the two models Munchr needs:
+
+```bash
+# 768-dim embedding model — required, do not swap without a DB migration
+ollama pull nomic-embed-text
+
+# Chat / planning model (4b is a good speed/quality trade-off)
+ollama pull qwen3.5:4b
+```
+
+> **Embedding dimension**: the schema fixes vectors at **768 dimensions**. `nomic-embed-text` produces exactly 768 — swapping to a 384- or 1024-dim model requires a DB migration.
+
+### 3. Run the API
+
+From the `api/` directory:
 
 ```bash
 export JDBC_URL='jdbc:postgresql://localhost:5432/munchr?user=munchr&password=munchr'
 export AI_BACKEND=ollama
 export ENABLE_DEV_BOOTSTRAP=true
+export OLLAMA_CHAT_MODEL=qwen3.5:4b
 ./gradlew run
 ```
 
-Optional overrides (defaults shown):
+The API is ready when you see:
+
+```
+Application started in X.XXX seconds.
+```
+
+**Optional environment variables** (defaults shown):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama API base URL |
-| `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Embedding model (must produce 768-dim vectors) |
+| `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Embedding model (must be 768-dim) |
 | `OLLAMA_CHAT_MODEL` | `qwen3.5` | Chat / planning model |
 
-### 5 — Seed sample cookbook chunks
+### 4. Seed sample data
+
+In a second terminal, once the API is running:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/dev/bootstrap-demo | jq .
 ```
 
-This inserts three sample recipes and runs real embeddings through Ollama so vector search works immediately, without needing to ingest a PDF.
+This inserts three sample recipes and runs real embeddings so vector search works immediately — no PDF ingestion required.
 
-### 6 — Run the web UI
+Only available when `ENABLE_DEV_BOOTSTRAP=true`.
 
-From `web/`:
+### 5. Run the frontend
+
+From the `web/` directory:
 
 ```bash
-npm install
+npm install   # first time only
 npm run dev
 ```
 
-Open **http://localhost:5173** — the Vite dev server proxies `/api/*` to the Ktor API.
+Open **http://localhost:5173**.
 
 ---
 
-## Run with fake stubs (no external calls)
+## AI backends
 
-From `api/`:
+| `AI_BACKEND` | Embeddings | Planner | External deps |
+| --- | --- | --- | --- |
+| `fake` (default) | Deterministic random vectors | Canned JSON response | None |
+| `ollama` | Local Ollama model | Local Ollama model | Ollama on `localhost:11434` |
+| `vertex` | Vertex AI `text-embedding-004` | Vertex AI Gemini | GCP project + ADC |
+
+### Fake stubs (no external calls)
+
+Useful for frontend development or CI:
 
 ```bash
-export USE_FAKE_AI=true
+export AI_BACKEND=fake
 export ENABLE_DEV_BOOTSTRAP=true
 ./gradlew run
 ```
 
-- `USE_FAKE_AI=true` — equivalent to `AI_BACKEND=fake`.
-- Embeddings are deterministic random vectors; the plan is a hard-coded JSON response.
-- Useful for front-end development or CI where no model is available.
+### Google Cloud Vertex AI
 
----
-
-## Run with Google Cloud Vertex AI
-
-Unset `AI_BACKEND` (or set it to `vertex`) and configure:
+Set `AI_BACKEND=vertex` (or leave `AI_BACKEND` unset — vertex is the default) and configure:
 
 | Variable | Purpose |
 | --- | --- |
-| `GCP_PROJECT_ID` | GCP project |
+| `GCP_PROJECT_ID` | GCP project ID |
 | `GCP_LOCATION` | e.g. `us-central1` |
 | `DOCUMENT_AI_PROCESSOR_NAME` | Full processor resource for scanned PDFs |
-| `VERTEX_EMBEDDING_MODEL` | Default `publishers/google/models/text-embedding-004` |
-| `VERTEX_GEMINI_MODEL` | Default `publishers/google/models/gemini-1.5-flash-002` |
+| `VERTEX_EMBEDDING_MODEL` | Default: `publishers/google/models/text-embedding-004` |
+| `VERTEX_GEMINI_MODEL` | Default: `publishers/google/models/gemini-1.5-flash-002` |
 
-Application Default Credentials must be available (`gcloud auth application-default login` locally, or a service account on Cloud Run).
+Application Default Credentials must be configured (`gcloud auth application-default login` locally, or a service account on Cloud Run).
 
 ---
 
-## HTTP API (summary)
+## HTTP API
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/health` | Liveness |
-| POST | `/sessions` | Create session |
-| POST | `/sessions/{id}/answers` | Save JSON answers + preference embedding |
-| POST | `/sessions/{id}/plans` | Retrieve chunks + generate weekly JSON plan |
-| GET | `/sessions/{id}/plans/latest` | Last stored plan |
+| GET | `/health` | Liveness check |
+| POST | `/sessions` | Create a new session |
+| POST | `/sessions/{id}/answers` | Save answers + generate preference embedding |
+| POST | `/sessions/{id}/plans` | Retrieve chunks + generate weekly plan |
+| GET | `/sessions/{id}/plans/latest` | Fetch the most recent stored plan |
 | POST | `/cookbooks` | Register `{ "title", "gcsUri" }` |
 | POST | `/cookbooks/{id}/ingest` | GCS download → OCR → chunk → embed → pgvector |
-| POST | `/dev/bootstrap-demo` | Available when `AI_BACKEND=fake\|ollama` + `ENABLE_DEV_BOOTSTRAP=true` |
+| POST | `/dev/bootstrap-demo` | Seed demo data (requires `ENABLE_DEV_BOOTSTRAP=true`) |
 
-## Container / Cloud Run
+---
 
-[api/Dockerfile](api/Dockerfile) builds with Gradle inside the image and runs the `installDist` entrypoint. Set `PORT`, `JDBC_URL`, and `AI_BACKEND` for your managed Postgres and chosen AI stack.
+## Docker / Cloud Run
+
+`api/Dockerfile` builds the API with Gradle inside the image and runs the `installDist` entrypoint:
+
+```bash
+docker build -t munchr-api ./api
+docker run -e PORT=8080 -e JDBC_URL=... -e AI_BACKEND=... -p 8080:8080 munchr-api
+```
+
+---
 
 ## License
 

@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.slf4j.LoggerFactory
 import java.util.UUID
+import kotlin.math.min
 
 class PlanService(
     private val config: AppConfig,
@@ -28,6 +29,9 @@ class PlanService(
     // comfortably under the 8192-token context window configured in OllamaPlanner.
     private val chunkLimit = if (config.aiBackend == "ollama") 12 else 48
     private val chunkCharCap = if (config.aiBackend == "ollama") 400 else Int.MAX_VALUE
+
+    /** Fetch extra candidates so we can drop chunks that violate explicit avoid rules and still fill the prompt. */
+    private val retrievalPoolCap = 128
 
     suspend fun generate(sessionId: UUID): String {
         log.info("[plan] starting generation for session={}", sessionId)
@@ -49,13 +53,37 @@ class PlanService(
         }
         log.info("[plan] preference embedding done in {}ms", System.currentTimeMillis() - t0)
 
-        log.info("[plan] searching similar chunks (limit={})…", chunkLimit)
+        val avoidTerms = AvoidanceFilter.applicableAvoidTerms(row.answers)
+        if (avoidTerms.isNotEmpty()) {
+            log.info("[plan] explicit avoid terms (expanded): {}", avoidTerms.joinToString(", "))
+        }
+
+        val poolLimit = min(chunkLimit * 8, retrievalPoolCap)
+        log.info("[plan] searching similar chunks (pool_limit={}, after_avoid_use={}, chunk_cap_chars={})…", poolLimit, chunkLimit, chunkCharCap)
         val t1 = System.currentTimeMillis()
-        val hits = chunks.searchSimilar(prefVec, chunkLimit)
-        if (hits.isEmpty()) {
+        val candidates = chunks.searchSimilar(prefVec, poolLimit)
+        if (candidates.isEmpty()) {
             throw IllegalStateException("No cookbook chunks indexed yet. Ingest at least one cookbook.")
         }
-        log.info("[plan] vector search returned {} chunks in {}ms", hits.size, System.currentTimeMillis() - t1)
+        val afterAvoid = AvoidanceFilter.filterChunks(candidates, row.answers)
+        val hits = afterAvoid.take(chunkLimit)
+        if (hits.isEmpty()) {
+            throw IllegalStateException(
+                "Every retrieved recipe matched something on your avoid list. " +
+                    "Try shortening or adjusting Avoid, or add more cookbook content.",
+            )
+        }
+        if (afterAvoid.size < chunkLimit) {
+            log.warn(
+                "[plan] only {} chunks after avoidance filter (wanted {}); vector search returned {} in {}ms",
+                afterAvoid.size,
+                chunkLimit,
+                candidates.size,
+                System.currentTimeMillis() - t1,
+            )
+        } else {
+            log.info("[plan] vector search returned {} candidates, {} after avoidance, using {} in {}ms", candidates.size, afterAvoid.size, hits.size, System.currentTimeMillis() - t1)
+        }
 
         val ctx = hits.joinToString("\n---\n") { h ->
             val text = if (h.chunkText.length > chunkCharCap) h.chunkText.take(chunkCharCap) + "…" else h.chunkText
@@ -68,9 +96,9 @@ class PlanService(
             1. ONLY suggest recipes that are explicitly named or described in the retrieved excerpts. Do NOT invent, guess, or use any recipe not present in those excerpts.
             2. DIETARY RESTRICTIONS ARE ABSOLUTE. If the user lists an ingredient to avoid (e.g. shellfish, nuts, gluten), exclude every recipe that contains that ingredient — even in small quantities. This rule overrides everything else.
             3. For recipeTitle use the EXACT name as it appears in the excerpt. Do not rename or paraphrase.
-            4. For pageStart copy the page number shown in the excerpt header (e.g. "p.42" → 42). If the excerpt shows "p.?" output null.
+            4. For pageStart copy the page number shown in the excerpt header (e.g. "p.42" → 42). If the excerpt shows "p.?" output null. (The server will fix page numbers from metadata when possible.)
             5. For cookbookTitle copy the name shown in the excerpt header exactly.
-            6. If there are not enough compliant recipes in the excerpts to fill all 7 days, repeat the best-matching ones rather than inventing new ones.
+            6. If there are not enough compliant recipes in the excerpts to fill all 7 days, do not repeat recipes instead you can try to find some that are neutral but still don't overwrite DIETARY RESTRICTIONS
 
             Output MUST be valid JSON only — no markdown fences, no extra text — with this exact shape:
             {"days":[
@@ -87,14 +115,15 @@ class PlanService(
         val raw = gemini.generateWeeklyPlanJson(system, user)
         log.info("[plan] LLM responded in {}ms, response_chars={}", System.currentTimeMillis() - t2, raw.length)
 
-        json.parseToJsonElement(raw)
+        val enriched = PlanJsonEnrichment.enrichWeeklyPlanJson(raw, hits)
+        json.parseToJsonElement(enriched)
         val modelVersion = when (config.aiBackend) {
             "fake" -> "fake"
             "ollama" -> config.ollamaChatModel
             else -> config.vertexGeminiModel
         }
-        mealPlans.insert(sessionId, raw, modelVersion)
+        mealPlans.insert(sessionId, enriched, modelVersion)
         log.info("[plan] generation complete, total={}ms", System.currentTimeMillis() - t0)
-        return raw
+        return enriched
     }
 }
