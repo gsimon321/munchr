@@ -2,7 +2,7 @@
 
 Web-first meal planner. A Vite + TypeScript frontend talks to a Kotlin ([Ktor](https://ktor.io/)) API. Cookbook PDFs are chunked and embedded into Postgres with [pgvector](https://github.com/pgvector/pgvector), and a weekly plan is generated via retrieval + an LLM planner.
 
-Three AI backends are supported: **fake** (offline stubs), **ollama** (fully local), and **vertex** (Google Cloud).
+Toggle between: **ollama** (fully local), and **vertex** (Google Cloud) AI Backends
 
 ---
 
